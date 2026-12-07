@@ -58,6 +58,12 @@
   
       integer keep1, discard1, TIME_BEGIN, TIME_END, TIME_RATE
 
+! fastercsfg: hash buckets that restrict the Section 3b search
+! (freeorb=.true. only). hhead(b) = first CSF of the block in bucket b,
+! hnext(j) = next (higher-index) CSF of the same block in j's bucket.
+      integer, dimension(:), allocatable :: hhead, hnext
+      integer            :: nhtab, maxblk, jh, ihb
+
 !cyc==================================================================== 
       integer            :: nmax_spec, lmax_spec,nmaxcan, nonsym_free
       integer            :: orb_spec_nl(0:25)
@@ -470,11 +476,37 @@
 ! Remove unneeded CSFs by the detail comparisons
 
       CALL SYSTEM_CLOCK(TIME_BEGIN,TIME_RATE)
+! fastercsfg: hash table, size = power of 2 >= 2 x largest block
+      if (freeorb) then
+        maxblk = maxval(TotCSFs_perblock(1,1:nblock))
+        if (maxblk .gt. 536870912) then
+          write(*,*) 'fastercsfg: block has more than 2**29 CSFs:', maxblk
+          stop 'fastercsfg: block too large for the hash table'
+        endif
+        nhtab = 1
+        do while (nhtab .lt. 2*maxblk)
+          nhtab = 2*nhtab
+        enddo
+        if (allocated(hhead)) deallocate(hhead)
+        if (allocated(hnext)) deallocate(hnext)
+        allocate(hhead(nhtab))
+        allocate(hnext(ntotcsf0))
+      endif
       ncfmin = 1
       do iblk = 1, nblock
        ncfmax = ncfmin + TotCSFs_perblock(1,iblk) - 1
        discard1 = 0
        keep1    = 0
+! fastercsfg: put every CSF of this block in its bucket. Inserted from
+! the end so that each bucket chain runs in increasing CSF index.
+       if (freeorb) then
+         hhead = 0
+         do jh = ncfmax, ncfmin, -1
+           ihb = int(iand(hashcsf(jh), int(nhtab-1,8))) + 1
+           hnext(jh) = hhead(ihb)
+           hhead(ihb) = jh
+         enddo
+       endif
        do icsf = ncfmin, ncfmax
         if (mod(icsf,50000).eq.0)                                     &
       write(*,*)'nblock, ntotcsf0, iblock, ncfmin, ncfmax, icsf=',    &
@@ -484,7 +516,18 @@
         keepc(icsf) = 1
         n = num_symorb(icsf) 
         !Keep or discard
-        do i = icsf + 1, ncfmax
+! fastercsfg: same comparisons as before; only the candidates change.
+!   freeorb=.false.: i = icsf+1, ..., ncfmax   (unchanged)
+!   freeorb=.true. : later CSFs of this block in icsf's hash bucket
+        i = icsf
+        do
+          if (freeorb) then
+            i = hnext(i)
+            if (i .eq. 0) exit
+          else
+            i = i + 1
+            if (i .gt. ncfmax) exit
+          endif
 !===================================================================== 
 !          ! The CSFs with the same conf1a string are grouped together
 !          ! in the original rcsf.out, hence,  
@@ -566,4 +609,41 @@
          write(*,*)"Warning !!! keep1 /= nkeep within rcsfsym_cyc.f90"
 
       return
+
+      contains
+
+! fastercsfg: hash of CSF j, built only from quantities that Section 3b
+! (freeorb=.true.) requires to be EQUAL for a match: num_symorb, lconf1,
+! lconf1a, lconf2a, lconf3a, conf1a(1:lconf1a), conf1c, conf2a(1:lconf2a),
+! conf3a(1:lconf3a). conf1b is NOT used (only compared when n=2).
+! Strings are hashed over at most their declared length; that is a
+! prefix of what 3b compares, so equal-in-3b implies equal hash.
+! All terms are >= 0 and h < 2**31, so h*31+x < 2**36: no overflow.
+      integer(kind=8) function hashcsf(j)
+      integer, intent(in) :: j
+      integer(kind=8), parameter :: hp = 2147483647_8
+      integer(kind=8) :: h
+      integer :: ii
+
+      h = 5381_8
+      h = mod(h*31_8 + int(num_symorb(j),8), hp)
+      h = mod(h*31_8 + int(lconf1(j),8),     hp)
+      h = mod(h*31_8 + int(lconf1a(j),8),    hp)
+      h = mod(h*31_8 + int(lconf2a(j),8),    hp)
+      h = mod(h*31_8 + int(lconf3a(j),8),    hp)
+      do ii = 1, min(lconf1a(j), len(conf1a(j)))
+        h = mod(h*31_8 + int(ichar(conf1a(j)(ii:ii)),8), hp)
+      enddo
+      do ii = 1, len(conf1c(j))
+        h = mod(h*31_8 + int(ichar(conf1c(j)(ii:ii)),8), hp)
+      enddo
+      do ii = 1, min(lconf2a(j), len(conf2a(j)))
+        h = mod(h*31_8 + int(ichar(conf2a(j)(ii:ii)),8), hp)
+      enddo
+      do ii = 1, min(lconf3a(j), len(conf3a(j)))
+        h = mod(h*31_8 + int(ichar(conf3a(j)(ii:ii)),8), hp)
+      enddo
+      hashcsf = h
+      end function hashcsf
+
       end
